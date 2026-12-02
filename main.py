@@ -10,7 +10,7 @@ def main():
     pc1 = Client('PC1')
 
     pc0.connect_to(pc1)
-    pc1.disconnect_from(pc0)
+    pc0.disconnect_from(pc1)
 
     pc0.ipconfig()
     pc1.ipconfig()

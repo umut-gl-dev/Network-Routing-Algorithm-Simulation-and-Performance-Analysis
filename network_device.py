@@ -89,14 +89,37 @@ class NetworkDevice:
                         interface.connect_to(other_interface)
                         self.linked_devices[interface] = other_interface
                         other.linked_devices[other_interface] = interface
+                        self.connection = True
+                        other.connection = True
                         return True
         return False
 
-    def disconnect_from(self, other):
-        for this, other in self.linked_devices.items():
-            this.disconnect()
-            other.disconnect()
+    def check_mac_address(self, address):
+        for type, interfaces in self.network_interfaces.items():
+            for interface in interfaces:
+                if (interface.mac_address == address):
+                    return True
 
+
+    def disconnect_from(self, other):
+        temp_interface = NetworkInterface()
+        temp_other_interface = NetworkInterface()
+
+        for interface, other_interface in self.linked_devices.items():
+            if(other.check_mac_address(other_interface.mac_address)):
+                interface.disconnect()
+                other_interface.disconnect()
+                temp_interface = interface
+                temp_other_interface = other_interface
+
+        self.linked_devices.pop(temp_interface)
+        other.linked_devices.pop(temp_other_interface)
+
+        self.update_connection_state()
+        other.update_connection_state()
+
+    def update_connection_state(self):
+        self.connection = (len(self.linked_devices) > 0)
 
     def on_start(self):
         self.activate_all()

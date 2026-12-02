@@ -8,7 +8,7 @@ BROADCAST_MAC = bytes.fromhex('FF FF FF FF FF FF')
 class NetworkInterface:
     def __init__(
             self,
-            name,
+            name = None,
             interface_type = None
     ):
         self.name = name
