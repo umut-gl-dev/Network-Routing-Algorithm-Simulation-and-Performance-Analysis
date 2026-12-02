@@ -1,58 +1,33 @@
-from numpy.distutils.fcompiler import none
-
 import mac
 from colorama import Fore, Back, Style, init
-
+from queue import Queue
 init(autoreset=True)
 
-# Veri Gönderme (TX/Transmit)
-# Veri Alma (RX/Receive)
-# Bağlantı Durumu (LINK_UP/LINK_DOWN)
-# Bağlantı Hızı
-# Dublex (HALF/FULL)
-# Fiziksel bağlantı ve Mantıksal bağlantı
-
-# Hız
-# Duplex türü
-# MTU(Maximum Transmission Unit) tek ağ paketinin maksimum byte boyutu
+BROADCAST_MAC = bytes.fromhex('FF FF FF FF FF FF')
 
 class NetworkInterface:
     def __init__(
             self,
-            name,
-            interface_type,
-            mac_address = None,
-            ip_address = None,
-            subnet_mask = None,
-            gateway = None,
+            name = None,
+            interface_type = None
     ):
-        # Identity
         self.name = name
         self.interface_type = interface_type
+        self.mac_address = mac.generate_mac()
+        self.ip_address = None
+        self.subnet_mask = None
+        self.gateway_address = None
+        self.dhcp_server_address = None
+        self.is_dhcp_enabled = True
 
-        # Hardware / Link
-        self.mac_address = mac_address or mac.generate_mac()
-        self.is_connected = False
+        self.admin_up = False
+        self.oper_up = False
+        self.link_up = False
 
-        # Network Configuration
-        self.ip_address = ip_address
-        self.subnet_mask = subnet_mask
-        self.gateway = gateway
-
-        # Statistics
-        self.rx_bytes = 0
-        self.tx_bytes = 0
-        self.rx_packets = 0
-        self.tx_packets = 0
-        self.rx_errors = 0
-        self.tx_errors = 0
-
-        # Interface State
-        self.admin_up = False # Administrative State
-        self.oper_up = False # Operational State
+        self.peer = None
+        self.inbox = Queue() # frame'leri saklayan kuyruk
 
     def enable(self):
-        """Enable interface administratively"""
         self.admin_up = True
         self.update_oper_state()
 
@@ -61,24 +36,40 @@ class NetworkInterface:
         self.update_oper_state()
 
     def update_oper_state(self):
-        """Update operational state based on admin and physical link"""
-        self.oper_up = self.admin_up and self.is_connected
+        self.oper_up = self.admin_up and self.link_up
 
-    def set_link_state(self, connected):
-        """Update physical link state"""
-        self.is_connected = connected
-        self.update_oper_state()
+    def set_link_state(self, state):
+        self.link_up = state
 
-    def set_ip(self, ip_address, subnet_mask=None, gateway=None):
+    def get_mac_address(self):
+        return self.mac_address
+
+    def configure_network(
+            self,
+            ip_address,
+            subnet_mask,
+            gateway_address,
+            is_dhcp_enabled,
+            dhcp_server_address,
+    ):
         self.ip_address = ip_address
         self.subnet_mask = subnet_mask
-        self.gateway = gateway
+        self.gateway_address = gateway_address
+        self.is_dhcp_enabled = is_dhcp_enabled
+        self.dhcp_server_address = dhcp_server_address
 
-    def get_status(self):
-        return {
-            f"Administrative State: {self.admin_up}"
-            f"Operational State   ": "UP" if self.oper_up else "DOWN"
-        }
+    def connect_to(self, other_interface):
+        self.peer = other_interface
+        other_interface.peer = self.peer
+        self.set_link_state(True)
+        other_interface.set_link_state(True)
+
+    def disconnect(self):
+        if self.peer:
+            self.peer.set_link_state(False)
+            self.peer.peer = None
+        self.set_link_state(False)
+        self.peer = None
 
     def __str__(self):
         title = Fore.CYAN + Style.BRIGHT
@@ -87,12 +78,11 @@ class NetworkInterface:
 
         return (
             f"{title}{self.interface_type} adapter {self.name}:{Style.RESET_ALL}\n"
-            f"{label}   Media State. . . . . . . . . : {value}{'Media connected' if self.is_connected else 'Media Disconnected'}\n"
+            f"{label}   Media State. . . . . . . . . : {value}{'Media connected' if self.link_up else 'Media disconnected'}\n"
             f"{label}   Physical Address . . . . . . : {value}{mac.bytes_to_mac(self.mac_address)}\n"
+            f"{label}   DHCP Enabled . . . . . . . . : {value}{'Yes' if self.is_dhcp_enabled else 'No'}\n"
             f"{label}   IPv4 Address . . . . . . . . : {value}{self.ip_address}\n"
             f"{label}   Subnet Mask. . . . . . . . . : {value}{self.subnet_mask}\n"
-            f"{label}   Default Gateway. . . . . . . : {value}{self.gateway}"
+            f"{label}   Default Gateway. . . . . . . : {value}{self.gateway_address}\n"
+            f"{label}   DHCP Server. . . . . . . . . : {value}{self.dhcp_server_address}\n"
         )
-
-    def get_mac_address(self):
-        return self.mac_address
