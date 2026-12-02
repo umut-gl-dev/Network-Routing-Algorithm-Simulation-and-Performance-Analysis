@@ -88,12 +88,14 @@ class NetworkDevice:
                     if (interface.link_up == False) and (other_interface.link_up == False):
                         interface.connect_to(other_interface)
                         self.linked_devices[interface] = other_interface
+                        other.linked_devices[other_interface] = interface
                         return True
         return False
 
     def disconnect_from(self, other):
         for this, other in self.linked_devices.items():
             this.disconnect()
+            other.disconnect()
 
 
     def on_start(self):
