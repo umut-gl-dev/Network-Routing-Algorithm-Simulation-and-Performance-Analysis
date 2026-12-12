@@ -11,8 +11,8 @@ from network_frame import (
     is_same_subnet,
 )
 @dataclass
-class RouterEntry():
-    network: str
+class RouterEntry(): 
+    network: str 
     subnet_mask:str 
     interface_name:str
     next_hop :Optional[str]=None
@@ -71,14 +71,20 @@ class Router(NetworkDevice):
         metric: float = 1,
         protocol: str = "STATIC",
     ):
-        NetworkAddres = ipaddress.IPv4Network(f"{network}/{subnet_mask}", strict=False)
-        NetworkAddres = str(NetworkAddres.network_address)
-        for i in list(self.routing_table):
-            if i.network == NetworkAddres and i.subnet_mask == subnet_mask and i.protocol == protocol:
-                self.routing_table.remove(i)
+        """Yonlendirme tablosuna statik veya algoritma tarafindan hesaplanan rota ekler."""
+        network_address = str(
+            ipaddress.IPv4Network(f"{network}/{subnet_mask}", strict=False).network_address
+        )
+        for entry in list(self.routing_table):
+            if (
+                entry.network == network_address
+                and entry.subnet_mask == subnet_mask
+                and entry.protocol == protocol
+            ):
+                self.routing_table.remove(entry)
         self.routing_table.append(
             RouterEntry(
-                network=NetworkAddres,
+                network=network_address,
                 subnet_mask=subnet_mask,
                 interface_name=interface_name,
                 next_hop=next_hop,
@@ -86,11 +92,10 @@ class Router(NetworkDevice):
                 protocol=protocol,
             )
         )
-    def clear_routes(
-        self,
-        protocol: Optional[str]= None
-    ):
-        for i in list(self.routing_table):
+
+    def clear_routes(self, protocol: Optional[str] = None):
+        """Belirli bir protokole ait veya dogrudan bagli (CONNECTED) disindaki rotalari temizler."""
+        for entry in list(self.routing_table):
             if protocol is not None:
                 if i.protocol == protocol:
                     self.routing_table.remove(i)
