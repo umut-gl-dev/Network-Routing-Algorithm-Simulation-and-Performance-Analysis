@@ -1,3 +1,5 @@
+import ipaddress
+from dataclasses import dataclass
 from typing import Dict, Optional
 from network_device import NetworkDevice
 from network_frame import (
@@ -8,6 +10,18 @@ from network_frame import (
     is_multicast_ip,
     is_same_subnet,
 )
+@dataclass
+class RouterEntry(): 
+    network: str 
+    subnet_mask:str 
+    interface_name:str
+    next_hop :Optional[str]=None
+    metric: float = 0 
+    protocol: str= "STATIC"
+    def get_network(self)->ipaddress.IPv4Network:
+        return ipaddress.IPv4Network(f"{self.network}/{self.subnet_mask}", strict=False)
+    def matches(self ,dst_ip: str)-> bool:
+        return ipaddress.IPv4Address(dst_ip) in self.get_network() 
 
 
 class Router(NetworkDevice):
@@ -22,11 +36,95 @@ class Router(NetworkDevice):
         super().__init__(name, "ROUTER")
         self.dhcp_services: Dict[str, object] = {}
         self.dns_service = None
-
+        self.routing_table=[]
+        
         for _ in range(port_count):
             iface = self.create_network_interface("ETHERNET")
             iface.is_dhcp_enabled = False
+    def update_connected_route(
+        self,
+        interface_name :str,
+        ip_address :str,
+        subnet_mask: str
+    ):
+        NetworkAddres=ipaddress.IPv4Network(f"{ip_address}/{subnet_mask}", strict=False)
+        NetworkAddres=str(NetworkAddres.network_address)
+        for i in list(self.routing_table):
+            if interface_name == i.interface_name and i.protocol == "CONNECTED":
+                self.routing_table.remove(i)
+        self.routing_table.append(
+            RouterEntry(
+                network=NetworkAddres,
+                subnet_mask=subnet_mask,
+                interface_name=interface_name,
+                next_hop=None,
+                metric=0,
+                protocol="CONNECTED",
+            )
+        )
+    def add_route(
+        self,
+        network: str,
+        subnet_mask: str,
+        interface_name: str,
+        next_hop: Optional[str] = None,
+        metric: float = 1,
+        protocol: str = "STATIC",
+    ):
+        """Yonlendirme tablosuna statik veya algoritma tarafindan hesaplanan rota ekler."""
+        network_address = str(
+            ipaddress.IPv4Network(f"{network}/{subnet_mask}", strict=False).network_address
+        )
+        for entry in list(self.routing_table):
+            if (
+                entry.network == network_address
+                and entry.subnet_mask == subnet_mask
+                and entry.protocol == protocol
+            ):
+                self.routing_table.remove(entry)
+        self.routing_table.append(
+            RouterEntry(
+                network=network_address,
+                subnet_mask=subnet_mask,
+                interface_name=interface_name,
+                next_hop=next_hop,
+                metric=metric,
+                protocol=protocol,
+            )
+        )
 
+    def clear_routes(self, protocol: Optional[str] = None):
+        """Belirli bir protokole ait veya dogrudan bagli (CONNECTED) disindaki rotalari temizler."""
+        for entry in list(self.routing_table):
+            if protocol is not None:
+                if entry.protocol == protocol:
+                    self.routing_table.remove(entry)
+            else:
+                if entry.protocol != "CONNECTED":
+                    self.routing_table.remove(entry)
+
+    def print_routing_table(self):
+        print(self.name)
+        for i in list(self.routing_table):
+            print(f"NetworkAdress: {i.network} / {i.subnet_mask} / {i.interface_name} / {i.next_hop} / {i.metric} / {i.protocol}")
+
+
+    def lookup_route(self, dst_ip: str):
+        best = None
+        for i in list(self.routing_table):
+            port = self.get_interface(i.interface_name)
+            if port is None or not port.oper_up or port.peer is None:
+                continue
+            if not i.matches(dst_ip):
+                continue
+            if best is None:
+                best = i
+            elif i.get_network().prefixlen > best.get_network().prefixlen:
+                best = i
+            elif i.get_network().prefixlen == best.get_network().prefixlen and i.metric < best.metric:
+                best = i
+        return best
+                    
     def configure_interface(
             self,
             interface_name: str,
@@ -45,6 +143,7 @@ class Router(NetworkDevice):
             dhcp_server_address=None,
             dns_server_address=dns_server_address,
         )
+        self.update_connected_route(interface_name, ip_address, subnet_mask)
         return True
 
     def enable_dhcp(
@@ -142,15 +241,17 @@ class Router(NetworkDevice):
             )
             return
 
-        egress_iface = self._find_connected_egress_interface(ip_packet.dst_ip)
-        if egress_iface is None:
-            self.log(f"Dogrudan bagli alt ag bulunamadi (routing table yok): {ip_packet.dst_ip}")
+        route = self.lookup_route(ip_packet.dst_ip)
+        if route is None:
+            self.log(f"Routing table'da uygun rota bulunamadi: {ip_packet.dst_ip}")
             self.emit_packet_event(
                 "DROPPED",
                 ingress_interface,
-                f"Dogrudan bagli alt ag yok (routing table yok): {ip_packet.dst_ip}",
+                f"Routing table'da uygun rota yok: {ip_packet.dst_ip}",
             )
             return
+
+        egress_iface = self.get_interface(route.interface_name)
 
         forwarded_pkt = IPPacket(
             src_ip=ip_packet.src_ip,
@@ -160,7 +261,8 @@ class Router(NetworkDevice):
             ttl=ip_packet.ttl - 1,
         )
 
-        dst_mac = self.lookup_arp(ip_packet.dst_ip)
+        arp_ip = route.next_hop if route.next_hop is not None else ip_packet.dst_ip
+        dst_mac = self.lookup_arp(arp_ip)
         if dst_mac is not None:
             fwd_frame = self.create_frame(
                 src_mac=egress_iface.mac_address,
@@ -170,9 +272,9 @@ class Router(NetworkDevice):
             )
             self.send_frame(egress_iface, fwd_frame)
         else:
-            self.pending_arp_packets.setdefault(ip_packet.dst_ip, []).append((egress_iface, forwarded_pkt))
-            self.emit_packet_event("QUEUED", egress_iface, f"Router ARP bekliyor ({ip_packet.dst_ip}) -> {forwarded_pkt}")
-            self.send_arp_request(egress_iface, ip_packet.dst_ip)
+            self.pending_arp_packets.setdefault(arp_ip, []).append((egress_iface, forwarded_pkt))
+            self.emit_packet_event("QUEUED", egress_iface, f"Router ARP bekliyor ({arp_ip}) -> {forwarded_pkt}")
+            self.send_arp_request(egress_iface, arp_ip)
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
         if not ingress_interface.accepts_frame(frame):

@@ -1,7 +1,7 @@
 import mac
 from colorama import Fore, Style, init
 from queue import Queue
-
+import cable 
 init(autoreset=True)
 
 BROADCAST_MAC = mac.BROADCAST_MAC
@@ -33,6 +33,10 @@ class NetworkInterface:
         self.inbox = Queue()  # frame'leri saklayan kuyruk
         self.multicast_macs = set()
         self.multicast_ips = set()
+
+        self.cable_type = None
+        self.distance = 0
+        self.cost = 1.0
 
     def enable(self):
         self.admin_up = True
@@ -99,7 +103,16 @@ class NetworkInterface:
         self.peer.inbox.put(frame)
         return True
 
-    def connect_to(self, other_interface):
+    def connect_to(self, other_interface, cable_type="CAT6", distance=10):
+        cost = cable.calculate_cable_cost(cable_type, distance)
+        self.cable_type = cable_type
+        self.distance = distance
+        self.cost = cost
+
+        other_interface.cable_type = cable_type
+        other_interface.distance = distance
+        other_interface.cost = cost
+
         self.peer = other_interface
         other_interface.peer = self
 
@@ -108,9 +121,15 @@ class NetworkInterface:
 
     def disconnect(self):
         if self.peer:
+            self.peer.cable_type = None
+            self.peer.distance = 0
+            self.peer.cost = 1.0
             self.peer.peer = None
             self.peer.set_link_state(False)
 
+        self.cable_type = None
+        self.distance = 0
+        self.cost = 1.0
         self.peer = None
         self.set_link_state(False)
 
