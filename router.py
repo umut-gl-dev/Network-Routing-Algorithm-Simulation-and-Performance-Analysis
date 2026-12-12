@@ -97,11 +97,11 @@ class Router(NetworkDevice):
         """Belirli bir protokole ait veya dogrudan bagli (CONNECTED) disindaki rotalari temizler."""
         for entry in list(self.routing_table):
             if protocol is not None:
-                if i.protocol == protocol:
-                    self.routing_table.remove(i)
+                if entry.protocol == protocol:
+                    self.routing_table.remove(entry)
             else:
-                if i.protocol != "CONNECTED":
-                    self.routing_table.remove(i)
+                if entry.protocol != "CONNECTED":
+                    self.routing_table.remove(entry)
 
     def print_routing_table(self):
         print(self.name)
