@@ -236,15 +236,17 @@ class Router(NetworkDevice):
             )
             return
 
-        egress_iface = self._find_connected_egress_interface(ip_packet.dst_ip)
-        if egress_iface is None:
-            self.log(f"Dogrudan bagli alt ag bulunamadi (routing table yok): {ip_packet.dst_ip}")
+        route = self.lookup_route(ip_packet.dst_ip)
+        if route is None:
+            self.log(f"Routing table'da uygun rota bulunamadi: {ip_packet.dst_ip}")
             self.emit_packet_event(
                 "DROPPED",
                 ingress_interface,
-                f"Dogrudan bagli alt ag yok (routing table yok): {ip_packet.dst_ip}",
+                f"Routing table'da uygun rota yok: {ip_packet.dst_ip}",
             )
             return
+
+        egress_iface = self.get_interface(route.interface_name)
 
         forwarded_pkt = IPPacket(
             src_ip=ip_packet.src_ip,
@@ -254,7 +256,8 @@ class Router(NetworkDevice):
             ttl=ip_packet.ttl - 1,
         )
 
-        dst_mac = self.lookup_arp(ip_packet.dst_ip)
+        arp_ip = route.next_hop if route.next_hop is not None else ip_packet.dst_ip
+        dst_mac = self.lookup_arp(arp_ip)
         if dst_mac is not None:
             fwd_frame = self.create_frame(
                 src_mac=egress_iface.mac_address,
@@ -264,9 +267,9 @@ class Router(NetworkDevice):
             )
             self.send_frame(egress_iface, fwd_frame)
         else:
-            self.pending_arp_packets.setdefault(ip_packet.dst_ip, []).append((egress_iface, forwarded_pkt))
-            self.emit_packet_event("QUEUED", egress_iface, f"Router ARP bekliyor ({ip_packet.dst_ip}) -> {forwarded_pkt}")
-            self.send_arp_request(egress_iface, ip_packet.dst_ip)
+            self.pending_arp_packets.setdefault(arp_ip, []).append((egress_iface, forwarded_pkt))
+            self.emit_packet_event("QUEUED", egress_iface, f"Router ARP bekliyor ({arp_ip}) -> {forwarded_pkt}")
+            self.send_arp_request(egress_iface, arp_ip)
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
         if not ingress_interface.accepts_frame(frame):

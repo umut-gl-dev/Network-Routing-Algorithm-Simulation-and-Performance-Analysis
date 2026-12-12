@@ -198,7 +198,14 @@ class NetworkDevice:
             for interface in interfaces:
                 print(interface)
 
-    def connect_to(self, other, interface_type: Optional[str] = None, auto_dhcp: bool = True):
+    def connect_to(
+            self,
+            other,
+            interface_type: Optional[str] = None,
+            auto_dhcp: bool = True,
+            cable_type: str = "CAT6",
+            distance: float = 10,
+    ):
         if interface_type is not None:
             types_to_try = [interface_type]
         elif (
@@ -220,7 +227,7 @@ class NetworkDevice:
                     if other_interface.link_up:
                         continue
 
-                    interface.connect_to(other_interface)
+                    interface.connect_to(other_interface, cable_type=cable_type, distance=distance)
 
                     self.linked_devices[interface] = other_interface
                     other.linked_devices[other_interface] = interface
