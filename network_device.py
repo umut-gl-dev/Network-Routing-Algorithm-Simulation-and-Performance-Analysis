@@ -48,7 +48,9 @@ class NetworkDevice:
         self.pending_arp_packets: Dict[str, List[tuple]] = {}
         self.dns_cache: Dict[str, str] = {}
         self.pending_dns_packets: Dict[str, List[tuple]] = {}
+        self._pending_dns_xids: Dict[str, set] = {}
         self._pending_dhcp_xids: Dict[int, Any] = {}
+        self._dhcp_requested_xids: set = set()
 
         self.received_frames: List[tuple] = []
         self.received_packets: List[Any] = []
@@ -320,7 +322,7 @@ class NetworkDevice:
     def _handle_arp_frame(self, interface, arp_pkt: arp.ARPPacket):
         if not isinstance(arp_pkt, arp.ARPPacket):
             return
-        if arp_pkt.sender_ip:
+        if arp_pkt.sender_ip and arp_pkt.sender_ip != "0.0.0.0":
             self.update_arp_table(arp_pkt.sender_ip, arp_pkt.sender_mac)
             self.emit_packet_event(
                 "ARP",
@@ -404,6 +406,30 @@ class NetworkDevice:
         self.send_frame(iface, igmp_frame)
         return True
 
+    def _send_or_queue_arp(
+            self,
+            iface,
+            next_hop_ip: str,
+            ip_pkt: IPPacket,
+            queue_prefix: str = "ARP bekleniyor",
+    ) -> bool:
+        dst_mac = self.lookup_arp(next_hop_ip)
+        if dst_mac is not None:
+            frame = self.create_frame(
+                src_mac=iface.mac_address,
+                dst_mac=dst_mac,
+                ether_type=EtherType.IPV4,
+                payload=ip_pkt,
+            )
+            return self.send_frame(iface, frame)
+
+        already_pending = next_hop_ip in self.pending_arp_packets
+        self.pending_arp_packets.setdefault(next_hop_ip, []).append((iface, ip_pkt))
+        self.emit_packet_event("QUEUED", iface, f"{queue_prefix} ({next_hop_ip}) -> {ip_pkt}")
+        if not already_pending:
+            self.send_arp_request(iface, next_hop_ip)
+        return True
+
     def send_ip_packet(
             self,
             dst_ip: str,
@@ -452,7 +478,8 @@ class NetworkDevice:
             return self.send_frame(iface, frame)
 
         # Unicast: Ayni subnette mi yoksa default gateway uzerinden mi?
-        if is_same_subnet(effective_src_ip, dst_ip, iface.subnet_mask):
+        subnet_anchor_ip = iface.ip_address or effective_src_ip
+        if is_same_subnet(subnet_anchor_ip, dst_ip, iface.subnet_mask):
             next_hop_ip = dst_ip
         elif iface.gateway_address:
             next_hop_ip = iface.gateway_address
@@ -461,20 +488,7 @@ class NetworkDevice:
             self.emit_packet_event("DROPPED", iface, f"{dst_ip} icin Default Gateway tanimli degil")
             return False
 
-        dst_mac = self.lookup_arp(next_hop_ip)
-        if dst_mac is not None:
-            frame = self.create_frame(
-                src_mac=iface.mac_address,
-                dst_mac=dst_mac,
-                ether_type=EtherType.IPV4,
-                payload=ip_pkt,
-            )
-            return self.send_frame(iface, frame)
-
-        self.pending_arp_packets.setdefault(next_hop_ip, []).append((iface, ip_pkt))
-        self.emit_packet_event("QUEUED", iface, f"ARP bekleniyor ({next_hop_ip}) -> {ip_pkt}")
-        self.send_arp_request(iface, next_hop_ip)
-        return True
+        return self._send_or_queue_arp(iface, next_hop_ip, ip_pkt)
 
     def send_unicast(self, dst_ip_or_domain: str, payload: Any, protocol: str = "DATA", interface=None) -> bool:
         if _is_ipv4_address(dst_ip_or_domain):
@@ -535,6 +549,9 @@ class NetworkDevice:
             return
 
         if msg.message_type == "OFFER":
+            if msg.transaction_id in self._dhcp_requested_xids:
+                return
+            self._dhcp_requested_xids.add(msg.transaction_id)
             req_msg = DHCPMessage(
                 message_type="REQUEST",
                 client_mac=interface.mac_address,
@@ -551,6 +568,7 @@ class NetworkDevice:
 
         elif msg.message_type == "ACK":
             self._pending_dhcp_xids.pop(msg.transaction_id, None)
+            self._dhcp_requested_xids.discard(msg.transaction_id)
             interface.configure_network(
                 ip_address=msg.offered_ip,
                 subnet_mask=msg.subnet_mask,
@@ -569,10 +587,42 @@ class NetworkDevice:
                 f"GW={msg.gateway_ip}, DNS={msg.dns_server_ip}"
             )
 
+        elif msg.message_type == "NAK":
+            self._pending_dhcp_xids.pop(msg.transaction_id, None)
+            self._dhcp_requested_xids.discard(msg.transaction_id)
+            self.emit_packet_event(
+                "DROPPED",
+                interface,
+                f"DHCP NAK alindi (xid={msg.transaction_id}, server={msg.server_ip})",
+            )
+            self.log(f"DHCP NAK alindi ({interface.name}, xid={msg.transaction_id})")
+
     # --- DNS Istemci Mantigi ---
-    def resolve_dns(self, domain_name: str, interface=None) -> Optional[str]:
+    def _send_dns_query(self, key: str, iface) -> bool:
         from dns import DNSMessage, generate_dns_xid
 
+        xid = generate_dns_xid()
+        self._pending_dns_xids.setdefault(key, set()).add(xid)
+        query = DNSMessage(
+            query_type="QUERY",
+            domain_name=key,
+            transaction_id=xid,
+        )
+        sent = self.send_ip_packet(
+            dst_ip=iface.dns_server_address,
+            payload=query,
+            protocol="DNS",
+            interface=iface,
+        )
+        if not sent:
+            pending_xids = self._pending_dns_xids.get(key)
+            if pending_xids is not None:
+                pending_xids.discard(xid)
+                if not pending_xids:
+                    self._pending_dns_xids.pop(key, None)
+        return sent
+
+    def resolve_dns(self, domain_name: str, interface=None) -> Optional[str]:
         key = domain_name.lower().strip(".")
         if key in self.dns_cache:
             return self.dns_cache[key]
@@ -582,17 +632,7 @@ class NetworkDevice:
             self.log(f"DNS sunucu adresi tanimli degil ({domain_name}).")
             return None
 
-        query = DNSMessage(
-            query_type="QUERY",
-            domain_name=key,
-            transaction_id=generate_dns_xid(),
-        )
-        self.send_ip_packet(
-            dst_ip=iface.dns_server_address,
-            payload=query,
-            protocol="DNS",
-            interface=iface,
-        )
+        self._send_dns_query(key, iface)
         return None
 
     def send_to_domain(self, domain_name: str, payload: Any, protocol: str = "DATA", interface=None) -> bool:
@@ -612,7 +652,9 @@ class NetworkDevice:
 
         self.pending_dns_packets.setdefault(key, []).append((iface, payload, protocol))
         self.emit_packet_event("QUEUED", iface, f"DNS yaniti bekleniyor ({key}) -> {payload}")
-        self.resolve_dns(key, interface=iface)
+        if not self._send_dns_query(key, iface):
+            self.pending_dns_packets.pop(key, None)
+            return False
         return True
 
     def _handle_dns_packet(self, interface, ip_packet: IPPacket):
@@ -623,6 +665,11 @@ class NetworkDevice:
             return
         if msg.query_type == "RESPONSE":
             key = msg.domain_name.lower().strip(".")
+            expected_xids = self._pending_dns_xids.get(key)
+            if expected_xids is not None:
+                if msg.transaction_id not in expected_xids:
+                    return
+                self._pending_dns_xids.pop(key, None)
             if msg.found and msg.resolved_ip:
                 self.dns_cache[key] = msg.resolved_ip
                 self.emit_packet_event("DNS", interface, f"DNS cozumledi: {key} -> {msg.resolved_ip}")
@@ -665,6 +712,8 @@ class NetworkDevice:
             self.emit_packet_event("DELIVERED", interface, f"Paket teslim alindi: {ip_packet}")
 
     def receive_frame(self, interface, frame: NetworkFrame):
+        if not interface.oper_up:
+            return
         if not interface.accepts_frame(frame):
             self.emit_packet_event(
                 "DROPPED",

@@ -40,8 +40,12 @@ def is_broadcast_ip(ip_addr: str, subnet_mask: Optional[str] = None, local_ip: O
     if ip_addr == "255.255.255.255":
         return True
     if subnet_mask and local_ip:
-        net = ipaddress.IPv4Network(f"{local_ip}/{subnet_mask}", strict=False)
-        return ipaddress.IPv4Address(ip_addr) == net.broadcast_address
+        try:
+            net = ipaddress.IPv4Network(f"{local_ip}/{subnet_mask}", strict=False)
+            if net.prefixlen < 31:
+                return ipaddress.IPv4Address(ip_addr) == net.broadcast_address
+        except ValueError:
+            return False
     return False
 
 

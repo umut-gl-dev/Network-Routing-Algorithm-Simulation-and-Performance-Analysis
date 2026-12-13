@@ -2,7 +2,5 @@
 /README.md
 /.idea
 /__pycache__
-/simulator.py
-/test_simulation.py
 /visualizer.py
 /main.py

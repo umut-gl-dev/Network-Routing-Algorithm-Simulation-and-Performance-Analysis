@@ -16,6 +16,8 @@ class Hub(NetworkDevice):
             iface.is_dhcp_enabled = False
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
+        if not ingress_interface.oper_up:
+            return
         self.received_frames.append((ingress_interface.name, frame))
         self.log(f"{ingress_interface.name} <- {frame} (tum diger portlara tekrarlaniyor)")
 

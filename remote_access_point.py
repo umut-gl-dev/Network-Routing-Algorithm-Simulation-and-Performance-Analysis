@@ -53,6 +53,8 @@ class RemoteAccessPoint(NetworkDevice):
                 self.emit_packet_event("MULTICAST", ingress_interface, f"AP IGMP LEAVE ({self.ssid}): {ingress_interface.name} -> {multicast_ip}", frame=frame)
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
+        if not ingress_interface.oper_up:
+            return
         self.received_frames.append((ingress_interface.name, frame))
         self.log(f"{ingress_interface.name} <- {frame}")
 
@@ -73,8 +75,8 @@ class RemoteAccessPoint(NetworkDevice):
 
         if mac.is_multicast_mac(frame.dst_mac):
             subscribers = self.multicast_table.get(frame.dst_mac)
-            if subscribers:
-                for port in subscribers:
+            if subscribers is not None:
+                for port in list(subscribers):
                     if port is not ingress_interface and port.oper_up and port.peer is not None:
                         self.send_frame(port, frame)
             else:
@@ -82,10 +84,12 @@ class RemoteAccessPoint(NetworkDevice):
             return
 
         out_port = self.mac_table.get(frame.dst_mac)
-        if out_port is not None:
-            if out_port is not ingress_interface and out_port.oper_up and out_port.peer is not None:
+        if out_port is not None and out_port.oper_up and out_port.peer is not None:
+            if out_port is not ingress_interface:
                 self.send_frame(out_port, frame)
         else:
+            if out_port is not None:
+                self.mac_table.pop(frame.dst_mac, None)
             self._flood(ingress_interface, frame)
 
 

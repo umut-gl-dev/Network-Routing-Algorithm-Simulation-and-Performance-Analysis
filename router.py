@@ -27,9 +27,8 @@ class RouterEntry():
 class Router(NetworkDevice):
     """
     OSI Katman 3 (Network Layer) Ag Cihazi: Router.
-    Not: Routing table henuz eklenmemistir; Router yalnizca kendisine dogrudan
-    bagli arayuzlerin alt aglari (directly connected subnets) arasinda paket iletir
-    ve broadcast domain'lerini izole eder.
+    Yonlendirme tablosu (routing_table) uzerinden dogrudan bagli ve cok atlamali
+    (multi-hop) alt aglar arasinda IP paketi iletir, broadcast domain'lerini izole eder.
     """
 
     def __init__(self, name: str, port_count: int = 4):
@@ -44,14 +43,16 @@ class Router(NetworkDevice):
     def update_connected_route(
         self,
         interface_name :str,
-        ip_address :str,
-        subnet_mask: str
+        ip_address :Optional[str],
+        subnet_mask: Optional[str]
     ):
-        NetworkAddres=ipaddress.IPv4Network(f"{ip_address}/{subnet_mask}", strict=False)
-        NetworkAddres=str(NetworkAddres.network_address)
         for i in list(self.routing_table):
             if interface_name == i.interface_name and i.protocol == "CONNECTED":
                 self.routing_table.remove(i)
+        if not ip_address or not subnet_mask:
+            return
+        NetworkAddres=ipaddress.IPv4Network(f"{ip_address}/{subnet_mask}", strict=False)
+        NetworkAddres=str(NetworkAddres.network_address)
         self.routing_table.append(
             RouterEntry(
                 network=NetworkAddres,
@@ -113,7 +114,7 @@ class Router(NetworkDevice):
         best = None
         for i in list(self.routing_table):
             port = self.get_interface(i.interface_name)
-            if port is None or not port.oper_up or port.peer is None:
+            if port is None or not port.oper_up or port.peer is None or not port.peer.oper_up:
                 continue
             if not i.matches(dst_ip):
                 continue
@@ -168,9 +169,35 @@ class Router(NetworkDevice):
         )
         return True
 
+    def disable_dhcp(self, interface_name: str) -> bool:
+        removed = self.dhcp_services.pop(interface_name, None)
+        return removed is not None
+
     def enable_dns(self, records: Optional[Dict[str, str]] = None):
         from dns import DNSService
-        self.dns_service = DNSService(records=records)
+        if self.dns_service is None:
+            self.dns_service = DNSService(records=records)
+        elif records:
+            for domain, ip in records.items():
+                self.dns_service.add_record(domain, ip)
+
+    def disable_dns(self) -> bool:
+        if self.dns_service is None:
+            return False
+        self.dns_service = None
+        return True
+
+    def add_dns_record(self, domain_name: str, ip_address: str) -> bool:
+        if self.dns_service is None:
+            return False
+        self.dns_service.add_record(domain_name, ip_address)
+        return True
+
+    def remove_dns_record(self, domain_name: str) -> bool:
+        if self.dns_service is None:
+            return False
+        self.dns_service.remove_record(domain_name)
+        return True
 
     def _is_own_ip(self, ip_address: str) -> bool:
         return any(
@@ -195,6 +222,11 @@ class Router(NetworkDevice):
             return
         reply = service.handle_message(ip_packet.payload, ingress_interface.ip_address)
         if reply is not None:
+            self.emit_packet_event(
+                "DHCP",
+                ingress_interface,
+                f"Router DHCP islendi: {ip_packet.payload.message_type} -> {reply.message_type} ({reply.offered_ip})",
+            )
             reply_frame = build_dhcp_broadcast_frame(
                 src_mac=ingress_interface.mac_address,
                 src_ip=ingress_interface.ip_address,
@@ -210,12 +242,80 @@ class Router(NetworkDevice):
         if ip_packet.payload.query_type == "QUERY":
             reply = self.dns_service.handle_message(ip_packet.payload)
             if reply is not None:
+                self.emit_packet_event(
+                    "DNS",
+                    ingress_interface,
+                    f"Router DNS yanitladi: {ip_packet.payload.domain_name} -> {reply.resolved_ip if reply.found else 'NXDOMAIN'}",
+                )
                 self.send_ip_packet(
                     dst_ip=ip_packet.src_ip,
                     payload=reply,
                     protocol="DNS",
-                    interface=ingress_interface,
+                    src_ip=ip_packet.dst_ip,
                 )
+
+    def send_ip_packet(
+            self,
+            dst_ip: str,
+            payload,
+            protocol: str = "DATA",
+            interface=None,
+            src_ip: Optional[str] = None,
+            ttl: int = 64,
+    ) -> bool:
+        if is_broadcast_ip(dst_ip, getattr(interface, "subnet_mask", None), getattr(interface, "ip_address", None)) or is_multicast_ip(dst_ip):
+            return super().send_ip_packet(
+                dst_ip=dst_ip,
+                payload=payload,
+                protocol=protocol,
+                interface=interface,
+                src_ip=src_ip,
+                ttl=ttl,
+            )
+
+        if (
+            interface is not None
+            and interface.oper_up
+            and interface.peer is not None
+            and interface.ip_address
+            and is_same_subnet(interface.ip_address, dst_ip, interface.subnet_mask)
+        ):
+            egress_iface = interface
+            arp_ip = dst_ip
+        else:
+            route = self.lookup_route(dst_ip)
+            if route is None:
+                self.emit_packet_event("DROPPED", interface, f"Router gonderiminde uygun rota yok ({dst_ip})")
+                return False
+            egress_iface = self.get_interface(route.interface_name)
+            if egress_iface is None or not egress_iface.oper_up or egress_iface.peer is None:
+                self.emit_packet_event("DROPPED", egress_iface, f"Cikis arayuzu aktif degil ({dst_ip})")
+                return False
+            arp_ip = route.next_hop if route.next_hop is not None else dst_ip
+
+        effective_src_ip = src_ip if src_ip is not None else egress_iface.ip_address
+        if effective_src_ip is None:
+            self.emit_packet_event("DROPPED", egress_iface, f"Kaynak IP tanimsiz ({dst_ip})")
+            return False
+
+        if is_broadcast_ip(dst_ip, egress_iface.subnet_mask, egress_iface.ip_address):
+            return super().send_ip_packet(
+                dst_ip=dst_ip,
+                payload=payload,
+                protocol=protocol,
+                interface=egress_iface,
+                src_ip=effective_src_ip,
+                ttl=ttl,
+            )
+
+        ip_pkt = IPPacket(
+            src_ip=effective_src_ip,
+            dst_ip=dst_ip,
+            protocol=protocol,
+            payload=payload,
+            ttl=ttl,
+        )
+        return self._send_or_queue_arp(egress_iface, arp_ip, ip_pkt, queue_prefix="Router ARP bekliyor")
 
     def _forward_ip_packet(self, ingress_interface, ip_packet: IPPacket):
         if ip_packet.ttl <= 1:
@@ -252,6 +352,17 @@ class Router(NetworkDevice):
             return
 
         egress_iface = self.get_interface(route.interface_name)
+        if egress_iface is None or not egress_iface.oper_up or egress_iface.peer is None:
+            self.emit_packet_event("DROPPED", egress_iface, f"Cikis arayuzu aktif degil: {ip_packet.dst_ip}")
+            return
+
+        if is_broadcast_ip(ip_packet.dst_ip, egress_iface.subnet_mask, egress_iface.ip_address):
+            self.emit_packet_event(
+                "DROPPED",
+                ingress_interface,
+                f"Router broadcast izolasyonu: {ip_packet.dst_ip} diger alt aglara gecirilmedi",
+            )
+            return
 
         forwarded_pkt = IPPacket(
             src_ip=ip_packet.src_ip,
@@ -262,21 +373,11 @@ class Router(NetworkDevice):
         )
 
         arp_ip = route.next_hop if route.next_hop is not None else ip_packet.dst_ip
-        dst_mac = self.lookup_arp(arp_ip)
-        if dst_mac is not None:
-            fwd_frame = self.create_frame(
-                src_mac=egress_iface.mac_address,
-                dst_mac=dst_mac,
-                ether_type=EtherType.IPV4,
-                payload=forwarded_pkt,
-            )
-            self.send_frame(egress_iface, fwd_frame)
-        else:
-            self.pending_arp_packets.setdefault(arp_ip, []).append((egress_iface, forwarded_pkt))
-            self.emit_packet_event("QUEUED", egress_iface, f"Router ARP bekliyor ({arp_ip}) -> {forwarded_pkt}")
-            self.send_arp_request(egress_iface, arp_ip)
+        self._send_or_queue_arp(egress_iface, arp_ip, forwarded_pkt, queue_prefix="Router ARP bekliyor")
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
+        if not ingress_interface.oper_up:
+            return
         if not ingress_interface.accepts_frame(frame):
             self.emit_packet_event("DROPPED", ingress_interface, f"Router NIC filtreledi: {frame}", frame=frame)
             return

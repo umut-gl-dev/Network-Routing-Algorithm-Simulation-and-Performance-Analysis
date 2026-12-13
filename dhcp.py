@@ -99,10 +99,33 @@ class DHCPService:
 
         if msg.message_type == "REQUEST":
             if msg.server_ip and msg.server_ip != effective_server_ip:
+                self.offered.pop(msg.client_mac, None)
                 return None
 
             requested_ip = msg.offered_ip or self._allocate_ip(msg.client_mac)
             if not requested_ip:
+                return DHCPMessage(
+                    message_type="NAK",
+                    client_mac=msg.client_mac,
+                    transaction_id=msg.transaction_id,
+                    server_ip=effective_server_ip,
+                )
+
+            try:
+                req_addr = int(ipaddress.IPv4Address(requested_ip))
+            except ValueError:
+                req_addr = -1
+
+            in_pool = int(self.start_ip) <= req_addr <= int(self.end_ip)
+            leased_to_other = any(
+                ip == requested_ip and owner_mac != msg.client_mac
+                for owner_mac, ip in self.leases.items()
+            )
+            reserved_special = requested_ip in {
+                ip for ip in (self.gateway_ip, self.dns_server_ip, effective_server_ip) if ip
+            }
+            if not in_pool or leased_to_other or reserved_special:
+                self.offered.pop(msg.client_mac, None)
                 return DHCPMessage(
                     message_type="NAK",
                     client_mac=msg.client_mac,
