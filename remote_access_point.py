@@ -38,19 +38,22 @@ class RemoteAccessPoint(NetworkDevice):
             if port.oper_up and port.peer is not None:
                 self.send_frame(port, frame)
 
-    def _handle_igmp(self, ingress_interface, frame: NetworkFrame):
+    def _handle_igmp(self, ingress_interface, frame: NetworkFrame) -> bool:
         if not isinstance(frame.payload, tuple) or len(frame.payload) < 2:
-            return
+            return False
         action, multicast_ip = frame.payload[0], frame.payload[1]
         mcast_mac = mac.ip_to_multicast_mac(multicast_ip)
         if action == "JOIN":
             self.multicast_table.setdefault(mcast_mac, set()).add(ingress_interface)
             self.emit_packet_event("MULTICAST", ingress_interface, f"AP IGMP JOIN ({self.ssid}): {ingress_interface.name} -> {multicast_ip}", frame=frame)
             self.log(f"IGMP JOIN ({self.ssid}): {ingress_interface.name} -> {multicast_ip}")
+            return True
         elif action == "LEAVE":
             if mcast_mac in self.multicast_table:
                 self.multicast_table[mcast_mac].discard(ingress_interface)
                 self.emit_packet_event("MULTICAST", ingress_interface, f"AP IGMP LEAVE ({self.ssid}): {ingress_interface.name} -> {multicast_ip}", frame=frame)
+                return len(self.multicast_table[mcast_mac]) == 0
+        return False
 
     def receive_frame(self, ingress_interface, frame: NetworkFrame):
         if not ingress_interface.oper_up:
@@ -65,8 +68,8 @@ class RemoteAccessPoint(NetworkDevice):
                 self.associated_clients.add(frame.src_mac)
 
         if frame.ether_type == EtherType.IGMP:
-            self._handle_igmp(ingress_interface, frame)
-            self._flood(ingress_interface, frame)
+            if self._handle_igmp(ingress_interface, frame):
+                self._flood(ingress_interface, frame)
             return
 
         if mac.is_broadcast_mac(frame.dst_mac):
@@ -77,7 +80,9 @@ class RemoteAccessPoint(NetworkDevice):
             subscribers = self.multicast_table.get(frame.dst_mac)
             if subscribers is not None:
                 for port in list(subscribers):
-                    if port is not ingress_interface and port.oper_up and port.peer is not None:
+                    if not port.oper_up or port.peer is None:
+                        subscribers.discard(port)
+                    elif port is not ingress_interface:
                         self.send_frame(port, frame)
             else:
                 self._flood(ingress_interface, frame)

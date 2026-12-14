@@ -339,6 +339,37 @@ class TestIGMPMulticastAndBroadcast(unittest.TestCase):
         sw_targets_after = [ev.dst_device for ev in sim.event_history if ev.src_device is sw]
         self.assertEqual(sw_targets_after, [])
 
+    def test_igmp_leave_on_chained_switch_preserves_remaining_subscriber(self):
+        sw_up = Switch("SW_UP", port_count=4)
+        sw_down = Switch("SW_DOWN", port_count=4)
+        src = Client("SRC")
+        sub1 = Client("SUB1")
+        sub2 = Client("SUB2")
+
+        src.configure_static("192.168.1.10", "255.255.255.0")
+        sub1.configure_static("192.168.1.11", "255.255.255.0")
+        sub2.configure_static("192.168.1.12", "255.255.255.0")
+
+        sim = NetworkSimulator([sw_up, sw_down, src, sub1, sub2])
+        src.connect_to(sw_up, "ETHERNET")
+        sw_up.connect_to(sw_down, "ETHERNET")
+        sub1.connect_to(sw_down, "ETHERNET")
+        sub2.connect_to(sw_down, "ETHERNET")
+
+        sub1.join_multicast_group("239.1.1.1")
+        sub2.join_multicast_group("239.1.1.1")
+        sim.run(max_ticks=15)
+
+        # SUB1 ayrilsa bile SUB2 hala SW_DOWN uzerinde oldugundan SW_UP -> SW_DOWN akisi kesilmemeli
+        sub1.leave_multicast_group("239.1.1.1")
+        sim.run(max_ticks=15)
+
+        src.send_multicast("239.1.1.1", "still-subscribed")
+        sim.run(max_ticks=15)
+
+        self.assertEqual(sub1.received_packets, [])
+        self.assertEqual([p.payload for p in sub2.received_packets], ["still-subscribed"])
+
     def test_router_isolates_limited_and_directed_broadcast_and_multicast(self):
         r = Router("R0", port_count=2)
         sw1 = Switch("SW1", port_count=4)

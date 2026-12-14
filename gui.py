@@ -520,12 +520,14 @@ class PacketTracerSimulatorGUI:
         self.tx_src_combo.pack(fill=tk.X, pady=(1, 5))
 
         ttk.Label(box, text="İletim Türü:").pack(anchor="w")
-        ttk.Combobox(
+        tx_type_combo = ttk.Combobox(
             box,
             textvariable=self.tx_type_var,
             values=["UNICAST", "MULTICAST", "BROADCAST", "ARP_REQUEST", "DNS_QUERY", "DHCP_DISCOVER"],
             state="readonly",
-        ).pack(fill=tk.X, pady=(1, 5))
+        )
+        tx_type_combo.pack(fill=tk.X, pady=(1, 5))
+        tx_type_combo.bind("<<ComboboxSelected>>", self._on_tx_type_change)
 
         ttk.Label(box, text="Hedef (IP / Domain / Multicast IP):").pack(anchor="w")
         self.tx_dst_combo = ttk.Combobox(box, textvariable=self.tx_dst_var)
@@ -1361,6 +1363,12 @@ class PacketTracerSimulatorGUI:
     # ------------------------------------------------------------------ #
     # Trafik Gönderimi & Algoritma Karşılaştırması
     # ------------------------------------------------------------------ #
+    def _on_tx_type_change(self, _event=None):
+        if self.tx_type_var.get() == "MULTICAST":
+            cur = self.tx_dst_var.get().strip()
+            if not cur or not is_multicast_ip(cur):
+                self.tx_dst_var.set("239.1.1.1")
+
     def _send_custom_traffic(self, auto_play: bool = True):
         src_name = self.tx_src_var.get()
         src_dev = self.device_map.get(src_name)
@@ -1560,7 +1568,7 @@ class PacketTracerSimulatorGUI:
         if endpoints and self.tx_src_var.get() not in endpoints:
             self.tx_src_var.set(endpoints[0])
 
-        ips = []
+        ips = ["239.1.1.1"]
         for d in self.devices:
             for iface in d.get_all_interfaces():
                 if iface.ip_address:
